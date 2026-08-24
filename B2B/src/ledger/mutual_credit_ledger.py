@@ -383,8 +383,46 @@ def update_member(state: dict, member_id: str, changes: dict, ratified_by: str, 
     }
     return _apply(state, "member_updated", payload, ts)
 
-def record_obligation(state: dict, obligation: dict, ts: int) -> tuple[dict, dict]:
-    """Record a trade credit obligation between two members."""
+def _projected_position(state: dict, member_id: str) -> int:
+    """Balance plus what is owed to the member, minus what the member owes.
+
+    Mirrors the projection _apply uses for the credit-line check; kept as a
+    helper so the optional offline ceiling can be evaluated before an event is
+    ever built (reject, never repair)."""
+    m_bal = state["members"][member_id]["balance_cents"]
+    owed_to = sum(o["amount_cents"] for o in state["obligations"].values()
+                  if o["creditor"] == member_id)
+    owed_by = sum(o["amount_cents"] for o in state["obligations"].values()
+                  if o["debtor"] == member_id)
+    return m_bal + owed_to - owed_by
+
+def record_obligation(state: dict, obligation: dict, ts: int,
+                      *, offline_ceiling_cents: int | None = None) -> tuple[dict, dict]:
+    """Record a trade credit obligation between two members.
+
+    `offline_ceiling_cents` (H2, hardening round 1) is an OPTIONAL per-replica
+    floor, tighter than the member's own credit line, for use while this replica
+    cannot see its twin. Absent (the default) means no extra ceiling and
+    byte-identical behaviour to before.
+
+    It has NO default on purpose (N-h1.2): the value is a governance parameter
+    of the cell, and a default silently becomes dogma. The engine forces the
+    decision to exist; it does not make it.
+
+    Honest scope (ST6): this bounds what THIS replica commits. It cannot bound
+    the COMBINED exposure across a partition, because a replica cannot know what
+    the other one accepted — that is visible only in the merged view, which is
+    what detect_divergence reports on."""
+    if offline_ceiling_cents is not None:
+        if not _is_strict_int(offline_ceiling_cents) or offline_ceiling_cents < 0:
+            raise ValueError("offline_ceiling_cents")
+        if not isinstance(obligation, dict):
+            raise ValueError("obligation")
+        debtor = obligation.get("debtor")
+        amount = obligation.get("amount_cents")
+        if debtor in state["members"] and _is_strict_int(amount):
+            if _projected_position(state, debtor) - amount < -offline_ceiling_cents:
+                raise ValueError("offline_ceiling_cents")
     payload = {
         "obligation": obligation
     }
@@ -561,3 +599,250 @@ def verify_chain(events: list) -> None:
         computed_hash = hashlib.sha256(canonical(core)).hexdigest()
         if h != computed_hash:
             raise ValueError("hash")
+
+# --- Hardening round 1: partition divergence + cell-graph circulation ---------
+# Spec: workflows/micorriza/hardening-r1/spec.md
+# Constraints: .../constraints.md   Failure model: .../failure-model.md
+#
+# All three are PURE REPORTS over an event list. None of them resolves anything,
+# none emits a verdict, none touches state. Resolution stays human (invariant 2).
+
+def _event_index(events: list) -> dict:
+    """Map obligation_id -> (debtor, creditor) from a chain, for attributing
+    clearing settlements back to the pair whose cycle was cancelled."""
+    parties = {}
+    for ev in events:
+        if ev.get("kind") == "obligation_recorded":
+            ob = ev["payload"]["obligation"]
+            parties[ob["id"]] = (ob["debtor"], ob["creditor"])
+    return parties
+
+
+def detect_divergence(chain_a: list, chain_b: list, *, credit_lines: dict | None = None) -> dict:
+    """Compare two event chains of the same cell after a partition (H1).
+
+    Local-first replicas accept obligations while they cannot see each other. The
+    credit line bounds exposure PER REPLICA, not per member across replicas, so
+    the same line can be committed twice. This reports that; it does not fix it.
+
+    Returns status / common prefix / fork point / per-branch summaries, and — when
+    `credit_lines` is supplied — the combined post-fork exposure per member and
+    the sorted list of members over their line.
+
+    NO recommendation is emitted: no canonical branch, no `resolved`, no verdict
+    (C-h1.6). Choosing which branch stands is a decision about goods that already
+    moved in the physical world, and that one-way door does not open inside the loop.
+
+    DECLARED LIMIT (ST1): this describes two WHOLE branches. A committee that
+    interleaves them event by event can traverse states neither branch ever had,
+    breaching an innocent member's line mid-replay; the orderings are factorial and
+    this function says nothing about them. The chosen ordering needs human attestation.
+    """
+    if not isinstance(chain_a, list) or not isinstance(chain_b, list):
+        raise ValueError("chain")
+    if not chain_a or not chain_b:
+        raise ValueError("chain")
+    if chain_a[0].get("hash") != chain_b[0].get("hash"):
+        raise ValueError("root")  # not the same cell (E-h1.2)
+
+    cell_id = chain_a[0]["payload"]["cell_id"]
+
+    prefix = 0
+    for ea, eb in zip(chain_a, chain_b):
+        if ea.get("hash") != eb.get("hash"):
+            break
+        prefix += 1
+
+    if prefix == len(chain_a) == len(chain_b):
+        status = "identical"
+    elif prefix == len(chain_a):
+        status = "fast_forward_b"
+    elif prefix == len(chain_b):
+        status = "fast_forward_a"
+    else:
+        status = "forked"
+
+    fork_point_seq = chain_a[prefix]["seq"] if status == "forked" else None
+
+    def summarise(chain):
+        tail = chain[prefix:]
+        kinds = {}
+        recorded = 0
+        for ev in tail:
+            kinds[ev["kind"]] = kinds.get(ev["kind"], 0) + 1
+            if ev["kind"] == "obligation_recorded":
+                recorded += ev["payload"]["obligation"]["amount_cents"]
+        return {
+            "len": len(tail),
+            "obligations_recorded_cents": recorded,
+            "event_kinds": {k: kinds[k] for k in sorted(kinds)},
+        }
+
+    combined = None
+    over_line = []
+    if credit_lines is not None:
+        if not isinstance(credit_lines, dict):
+            raise ValueError("credit_lines")
+        per_branch = {}
+        for label, chain in (("branch_a_cents", chain_a), ("branch_b_cents", chain_b)):
+            for ev in chain[prefix:]:
+                if ev["kind"] != "obligation_recorded":
+                    continue
+                ob = ev["payload"]["obligation"]
+                slot = per_branch.setdefault(ob["debtor"], {"branch_a_cents": 0, "branch_b_cents": 0})
+                slot[label] += ob["amount_cents"]
+        combined = {}
+        for member_id in sorted(per_branch):
+            a_cents = per_branch[member_id]["branch_a_cents"]
+            b_cents = per_branch[member_id]["branch_b_cents"]
+            line = credit_lines.get(member_id)
+            if not isinstance(line, dict) or "credit_min_cents" not in line:
+                continue
+            credit_min = line["credit_min_cents"]
+            total = a_cents + b_cents
+            # Both branches spent from the same line; the honest combined figure
+            # is the sum of what each branch committed against it.
+            over_by = max(0, total - abs(credit_min))
+            combined[member_id] = {
+                "branch_a_cents": a_cents,
+                "branch_b_cents": b_cents,
+                "combined_cents": total,
+                "credit_min_cents": credit_min,
+                "over_line_by_cents": over_by,
+            }
+            if over_by > 0:
+                over_line.append(member_id)
+
+    return {
+        "cell_id": cell_id,
+        "status": status,
+        "common_prefix_len": prefix,
+        "fork_point_seq": fork_point_seq,
+        "branch_a": summarise(chain_a),
+        "branch_b": summarise(chain_b),
+        "combined_exposure": combined,
+        "over_line_members": sorted(over_line),
+    }
+
+
+def circulation_report(events: list) -> dict:
+    """Fold a chain into the cell's circulation shape (H3). Integer basis points.
+
+    WHAT IT IS FOR. A mutual-credit circuit has trade cycles — that is its founding
+    premise ("no cycles, no system"). A pass-through front has none: value in, value
+    out, nothing circulating, so its ratio collapses. The same number is the cell's
+    own health metric, which is why measuring it costs nothing extra.
+
+    WHAT IT IS NOT FOR (ST3, and this is the load-bearing caveat). A sybil ring that
+    fabricates a cycle among colluding entities buys a healthy ratio at near-zero
+    cost, because no outside money has to move. This metric discriminates a LAZY
+    pass-through front, not a DILIGENT sybil ring. Anyone reading a healthy ratio as
+    "this cell is clean" has misread it, and N-h1.3 forbids the codebase from ever
+    making that claim.
+
+    `circulation_ratio_bp` is None on zero volume, never 0 (C-h1.3): "no data yet"
+    and "does not circulate" are different claims, and conflating them libels every
+    honest young cell.
+    """
+    if not isinstance(events, list) or not events:
+        raise ValueError("events")
+    parties = _event_index(events)
+
+    gross = 0
+    cleared = 0
+    settled = 0
+    cycles = 0
+    recorded_n = 0
+    pairs = set()
+    members_in_cycle = set()
+
+    for ev in events:
+        kind = ev.get("kind")
+        if kind == "obligation_recorded":
+            ob = ev["payload"]["obligation"]
+            gross += ob["amount_cents"]
+            recorded_n += 1
+            pairs.add((ob["debtor"], ob["creditor"]))
+        elif kind == "clearing_applied":
+            proposal = ev["payload"]["proposal"]
+            for s in proposal.get("settlements", []):
+                cleared += s["reduce_by_cents"]
+                pair = parties.get(s["obligation_id"])
+                if pair:
+                    members_in_cycle.update(pair)
+            cycles += proposal.get("metrics", {}).get("cycles_cancelled", 0)
+        elif kind == "obligation_settled":
+            settled += ev["payload"]["amount_cents"]
+
+    reciprocal = sum(1 for (d, c) in pairs if (c, d) in pairs) // 2
+    ratio = (cleared * 10000) // gross if gross > 0 else None
+
+    return {
+        "cell_id": events[0]["payload"]["cell_id"],
+        "gross_recorded_cents": gross,
+        "cleared_by_cycle_cents": cleared,
+        "settled_directly_cents": settled,
+        "circulation_ratio_bp": ratio,
+        "cycles_cancelled_total": cycles,
+        "obligations_recorded": recorded_n,
+        "distinct_pairs": len(pairs),
+        "reciprocal_pairs": reciprocal,
+        "members_ever_in_cycle": len(members_in_cycle),
+    }
+
+
+def cell_shape_report(events: list, *, min_cell_size: int) -> dict:
+    """Aggregate, identifier-free cell shape for VOLUNTARY bilateral due diligence
+    between two committees weighing a federation link (H4).
+
+    `min_cell_size` is REQUIRED and has no default (N-h1.2): the caller declares the
+    threshold, the engine does not invent one. Below it, concentration is withheld
+    and the withholding is visible — in a small cell an aggregate is a proxy for one
+    member's behaviour, and successive reports diffed over time attribute changes to
+    individual joins and leaves (ST2, deanonymisation by smallness).
+
+    NO VERDICT (C-h1.4). No boolean, no grade, no `healthy`, no `risk_level`. The
+    report returns numbers; any threshold is a human decision taken per federation.
+    Keeping it out of the code is what stops a due-diligence aid from hardening into
+    an admission gate — a blacklist rebuilt socially while the codebase truthfully
+    contains none (ST4).
+    """
+    if not _is_strict_int(min_cell_size) or min_cell_size < 0:
+        raise ValueError("min_cell_size")
+    circ = circulation_report(events)
+    cell_id = circ.pop("cell_id")
+
+    members = set()
+    by_pair = {}
+    by_debtor = {}
+    for ev in events:
+        if ev.get("kind") == "member_added":
+            members.add(ev["payload"]["member"]["id"])
+        elif ev.get("kind") == "obligation_recorded":
+            ob = ev["payload"]["obligation"]
+            key = (ob["debtor"], ob["creditor"])
+            by_pair[key] = by_pair.get(key, 0) + ob["amount_cents"]
+            by_debtor[ob["debtor"]] = by_debtor.get(ob["debtor"], 0) + ob["amount_cents"]
+
+    gross = circ["gross_recorded_cents"]
+    suppressed = len(members) < min_cell_size
+    if suppressed or gross == 0:
+        concentration = None
+        reason = ("cell smaller than min_cell_size; an aggregate would proxy one member"
+                  if suppressed else "no recorded volume")
+    else:
+        concentration = {
+            "top_pair_share_bp": (max(by_pair.values()) * 10000) // gross,
+            "top_debtor_share_bp": (max(by_debtor.values()) * 10000) // gross,
+        }
+        reason = None
+
+    return {
+        "cell_id": cell_id,
+        "members": len(members),
+        "age_events": len(events),
+        "circulation": circ,
+        "concentration": concentration,
+        "suppressed": concentration is None,
+        "suppressed_reason": reason,
+    }
