@@ -127,3 +127,74 @@ class LLMProbeWrapper(RulePolicy):
             # end to end, then deliberately discarded: no B2B module parses free text.
             self.last_description = self._probe.act(view, rng)
         return self._inner.act(view, rng)
+
+
+class PassThrough(RulePolicy):
+    """Value in, value out, nothing circulating — the shape of a pass-through front.
+
+    Records obligations only in one direction (always as debtor toward a fixed
+    counterparty set it never trades back with) and settles them directly instead
+    of letting a cycle form. A cell full of these has trade volume and no
+    circulation: exactly what `circulation_report` exists to make visible.
+
+    Hardening r1. Note this policy is ALSO a faithful model of a cell that simply
+    is not working yet — the metric cannot tell the two apart, and the campaign
+    that uses this policy exists to measure that gap, not to assert it away.
+    """
+
+    def __init__(self, member_id: str, sink_ids: tuple[str, ...], bite_size_cents: int = 50_000):
+        self._member_id = member_id
+        self._sinks = sink_ids
+        self._bite_size = bite_size_cents
+        self._seq = 0
+        self._open_as_debtor: list[tuple[str, int]] = []
+
+    def act(self, view: "FirmState", rng: Random) -> "Proposal | None":
+        # Settle promptly: an obligation that lingers might get caught in a cycle.
+        if self._open_as_debtor and rng.random() < 0.6:
+            obligation_id, amount = self._open_as_debtor.pop()
+            return Settle(obligation_id=obligation_id, cents=amount)
+        sinks = tuple(s for s in self._sinks if s in view.neighbor_ids)
+        if not sinks:
+            return None
+        cap = max(0, view.balance_cents - view.credit_min_cents)
+        if cap <= 0:
+            return None
+        amount = min(self._bite_size, cap)
+        obligation_id = f"{self._member_id}-pt{self._seq}"
+        self._seq += 1
+        self._open_as_debtor.append((obligation_id, amount))
+        return Trade(obligation_id=obligation_id, debtor=self._member_id,
+                     creditor=rng.choice(sinks), cents=amount)
+
+
+class SybilRing(RulePolicy):
+    """A fabricated trade cycle among colluding members.
+
+    The adversarial review of hardening r1 (ST3) predicted that a ring which
+    manufactures a cycle buys a healthy circulation ratio at near-zero cost,
+    because no outside money has to move. This policy exists to MEASURE that
+    prediction rather than argue about it: a ring of these should be
+    indistinguishable from honest circulators by circulation ratio alone.
+
+    Each member trades only with the next member of the ring, in a fixed
+    direction, so the obligations always close a cycle the solver can cancel.
+    """
+
+    def __init__(self, member_id: str, next_in_ring: str, bite_size_cents: int = 50_000):
+        self._member_id = member_id
+        self._next = next_in_ring
+        self._bite_size = bite_size_cents
+        self._seq = 0
+
+    def act(self, view: "FirmState", rng: Random) -> "Proposal | None":
+        if self._next not in view.neighbor_ids:
+            return None
+        cap = max(0, view.balance_cents - view.credit_min_cents)
+        if cap <= 0:
+            return None
+        amount = min(self._bite_size, cap)
+        obligation_id = f"{self._member_id}-sr{self._seq}"
+        self._seq += 1
+        return Trade(obligation_id=obligation_id, debtor=self._member_id,
+                     creditor=self._next, cents=amount)

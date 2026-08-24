@@ -777,8 +777,18 @@ def circulation_report(events: list) -> dict:
     reciprocal = sum(1 for (d, c) in pairs if (c, d) in pairs) // 2
     ratio = (cleared * 10000) // gross if gross > 0 else None
 
+    # A partial slice of a chain is a legitimate input (the simulation harness
+    # measures a window, not always the whole history), so the cell id is read
+    # from the genesis event when it is present and is None otherwise rather
+    # than assumed to be at index 0.
+    cell_id = None
+    for ev in events:
+        if ev.get("kind") == "cell_created":
+            cell_id = ev["payload"]["cell_id"]
+            break
+
     return {
-        "cell_id": events[0]["payload"]["cell_id"],
+        "cell_id": cell_id,
         "gross_recorded_cents": gross,
         "cleared_by_cycle_cents": cleared,
         "settled_directly_cents": settled,
