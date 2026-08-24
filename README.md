@@ -76,6 +76,14 @@ then verified against acceptance, property, and golden-set tests.
 
 ---
 
+## Threat model
+
+What this system cannot defend against is written down in [`THREAT-MODEL.md`](THREAT-MODEL.md)
+— seized replicas, malicious builds shipped under this name, criminal capture of a cell,
+invented invoices, deadlocked disputes, and the unresolvable tension between anti-money-
+laundering compliance and refusing to integrate with state reporting channels. Declared, not
+resolved: a threat handled in prose is worse than one left open.
+
 ## License
 
 Dual-licensed — see [`LICENSE.md`](LICENSE.md):

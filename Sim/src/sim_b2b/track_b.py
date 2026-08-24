@@ -199,3 +199,60 @@ def contracyclical_delta(with_crunch: WelfareReport, without_crunch: WelfareRepo
             - _scalar(without_crunch, "credit_enabled_liquidity_cents")
         ),
     }
+
+
+class B2BCirculationTrackB(TrackB):
+    """Measure-only: does the cell actually circulate, or only move value through?
+
+    Hardening r1. Folds the trace back into an event chain and hands it to the REAL
+    `circulation_report` in the ledger — the metric is not reimplemented here.
+
+    What this measures is simultaneously the cell's health (a mutual-credit circuit
+    that cancels no cycles is not doing its job) and the signature of a pass-through
+    front. What it does NOT measure is honesty: a sybil ring that fabricates a cycle
+    scores as healthy, which is why `SybilRing` exists as a population to run against
+    this. Track B is descriptive by construction — it reports the number, it never
+    renders a verdict on a cell or a member.
+    """
+
+    def __init__(self, circulation_report) -> None:
+        # Injected from the adapter's real ledger module (never imported here).
+        self._circulation_report = circulation_report
+
+    def measure(self, trace: Sequence[TraceEvent]) -> WelfareReport:
+        # Raw ledger events arrive as dicts; a ratified clearing arrives wrapped in
+        # a ClearingOutcome, whose applied_event is the real event (and is None when
+        # the solver found nothing to cancel). Both are unwrapped here so the fold
+        # sees the same chain the ledger wrote.
+        events: list[dict] = []
+        for e in trace:
+            result = e.result
+            if isinstance(result, ClearingOutcome):
+                if result.applied_event is not None:
+                    events.append(result.applied_event)
+            elif isinstance(result, dict) and "kind" in result and "seq" in result:
+                events.append(result)
+        events.sort(key=lambda e: e["seq"])
+        if not events:
+            return WelfareReport(metrics={
+                "circulation_ratio_bp": -1.0,   # sentinel: no chain in this trace
+                "gross_recorded_cents": 0.0,
+                "cleared_by_cycle_cents": 0.0,
+                "cycles_cancelled_total": 0.0,
+                "reciprocal_pairs": 0.0,
+            })
+        report = self._circulation_report(events)
+        ratio = report["circulation_ratio_bp"]
+        return WelfareReport(metrics={
+            # -1 encodes "no volume recorded", kept distinct from a true 0 for the
+            # same reason the engine returns None there: "no data yet" and "does not
+            # circulate" are different claims (C-h1.3).
+            "circulation_ratio_bp": float(ratio) if ratio is not None else -1.0,
+            "gross_recorded_cents": float(report["gross_recorded_cents"]),
+            "cleared_by_cycle_cents": float(report["cleared_by_cycle_cents"]),
+            "settled_directly_cents": float(report["settled_directly_cents"]),
+            "cycles_cancelled_total": float(report["cycles_cancelled_total"]),
+            "distinct_pairs": float(report["distinct_pairs"]),
+            "reciprocal_pairs": float(report["reciprocal_pairs"]),
+            "members_ever_in_cycle": float(report["members_ever_in_cycle"]),
+        })

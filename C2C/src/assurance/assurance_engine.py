@@ -109,6 +109,39 @@ def resolve(campaign: dict) -> dict:
             "binary campaign must have sponsor_bonus_cents == 0 "
             "(no market instrument in an equality room; anti-Sybil)")
 
+    # Optional staged disbursement (H5, hardening r1). Absent -> today's behaviour,
+    # byte for byte. No default schedule is invented: how many stages a work is
+    # worth is a governance decision of the group funding it (N-h1.5).
+    tranches = campaign.get("tranches")
+    if tranches is not None:
+        if kind != "monetary":
+            # A binary campaign is a head count in an equality/gift room with no
+            # stake; a disbursement schedule is a market instrument, and letting
+            # one in breaches the membrane exactly as a sponsor bonus would (C-h1.8).
+            raise ValueError("tranches are only valid on a monetary campaign")
+        if not isinstance(tranches, list) or not tranches:
+            raise ValueError("tranches must be a non-empty list")
+        seen_tranche_ids: set[str] = set()
+        share_total = 0
+        for t in tranches:
+            if not isinstance(t, dict):
+                raise ValueError("each tranche must be a dict")
+            tid = t.get("tranche_id")
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError("tranche_id must be a non-empty str")
+            if tid in seen_tranche_ids:
+                raise ValueError(f"duplicate tranche_id: {tid}")
+            seen_tranche_ids.add(tid)
+            share = t.get("share_bp")
+            if (not isinstance(share, int) or isinstance(share, bool) or share <= 0):
+                raise ValueError("share_bp must be int > 0")
+            share_total += share
+        if share_total != 10000:
+            # Reject, never repair: silently rescaling a caller's stated split
+            # changes who gets paid what without anyone deciding it (C-h1.9).
+            raise ValueError(
+                f"tranche share_bp must sum to exactly 10000, got {share_total}")
+
     expires_at = campaign.get("expires_at")
     if not isinstance(expires_at, str) or not expires_at.strip():
         raise ValueError("expires_at must be an ISO-8601 str")
@@ -157,7 +190,38 @@ def resolve(campaign: dict) -> dict:
     if status == "fires":
         # 4. fires: total escrowed (0 for binary); no bonus paid.
         total_pledged = sum(p.get("amount_cents", 0) or 0 for p in pledges)
-        resolution = {"fires": {"total_pledged_cents": total_pledged}, "refunds": []}
+        fires_block = {"total_pledged_cents": total_pledged}
+
+        if tranches is not None:
+            # Declared order IS the milestone order and is preserved, not sorted:
+            # sorting would destroy caller meaning, and a visible `sequence` is what
+            # makes an out-of-order ratification apparent to whoever reads the
+            # schedule (C-h1.10). Floor division, remainder distributed one cent at
+            # a time to the earliest milestones — the ones that fund work which must
+            # start before anything can be verified.
+            base = [(t["tranche_id"], t["share_bp"],
+                     total_pledged * t["share_bp"] // 10000) for t in tranches]
+            remainder = total_pledged - sum(amt for _, _, amt in base)
+            schedule = []
+            for i, (tid, share, amt) in enumerate(base):
+                if i < remainder:
+                    amt += 1
+                schedule.append({
+                    "tranche_id": tid,
+                    "sequence": i,
+                    "share_bp": share,
+                    "amount_cents": amt,
+                    # The engine NEVER releases a tranche. Releasing is a separate
+                    # human-gated step, exactly as firing the action always was:
+                    # the agent proposes, the human disposes (C-h1.11).
+                    "status": "pending_ratification",
+                })
+            if sum(s["amount_cents"] for s in schedule) != total_pledged:
+                raise AssuranceInvariantError(
+                    "tranche schedule does not conserve total_pledged_cents")
+            fires_block["disbursement_schedule"] = schedule
+
+        resolution = {"fires": fires_block, "refunds": []}
     else:
         # 5. refunds: full make-whole per committer + exact bonus split.
         pledged_by_token: dict[str, int] = {}
